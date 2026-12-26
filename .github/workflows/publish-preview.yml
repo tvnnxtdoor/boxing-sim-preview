@@ -1,0 +1,92 @@
+name: Publish Stage 2A preview
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages-preview
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      COMMIT: 2f6b24cc1ed21b191438217005cbd0637cbf933d
+      SOURCE: https://github.com/tvnnxtdoor/boxing-sim.git
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the exact verified commit (read-only, no credentials)
+        run: |
+          set -euo pipefail
+          git init --quiet src
+          cd src
+          git remote add origin "$SOURCE"
+          git remote set-url --push origin DISABLED
+          git fetch --quiet --depth=1 origin "$COMMIT"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+
+      - name: Verify the blob SHA of every file to be published
+        run: |
+          set -euo pipefail
+          cd src
+          bad=0
+          while read -r path want; do
+            got=$(git rev-parse "HEAD:$path" 2>/dev/null || echo MISSING)
+            if [ "$got" = "$want" ]; then echo "ok   $path $got"; else echo "FAIL $path got=$got want=$want"; bad=1; fi
+          done <<'EOF'
+          preview.html 9165a9c2e9500a55468d74ce10223ffd14b3b646
+          pack/index.js 8595b1a72a56173a542ea9bab19d12478e9f906d
+          pack/fx.js b341ccf42e7c96367567c2b1454270f41ab50193
+          pack/perf.js 51c2a88760e03f6c73c008a8e4acfa49098ee96d
+          pack/rng.js 36655910b2099c2aa13c1ed9905c8769ff5ee275
+          mocap.js 3713a815a922d3d86d061ef8773178a48d48918c
+          input-bridge.js ee19c8c2830060142415e7f26f70b48b56590511
+          input.mjs 62b8a0f622da5b043721fd097e65f1715ee4ae82
+          EOF
+          test "$bad" = 0
+
+      - name: Assemble the site (only the listed files)
+        run: |
+          set -euo pipefail
+          mkdir -p site/pack
+          cp src/preview.html src/mocap.js src/input-bridge.js src/input.mjs site/
+          cp src/pack/index.js src/pack/fx.js src/pack/perf.js src/pack/rng.js site/pack/
+          printf 'Boxing Sim Stage 2A preview (public, experimental, not production)\nsource commit %s\n' "$COMMIT" > site/version.txt
+          find site -type f | sort
+          test "$(find site -type f | wc -l)" = 9
+
+      - name: Upload the Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Record the preview address
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          echo "PUBLIC preview page (anyone with the link can open it): ${PAGE_URL}preview.html" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build stamp: ${PAGE_URL}version.txt" >> "$GITHUB_STEP_SUMMARY"
