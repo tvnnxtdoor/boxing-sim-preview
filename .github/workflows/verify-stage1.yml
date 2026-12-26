@@ -1,0 +1,151 @@
+name: Verify Stage 1 checkout
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-stage1
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      COMMIT: 68fe5b7a090125ba0dd70fec6a431a65bb4f88c1
+      SOURCE: https://github.com/tvnnxtdoor/boxing-sim.git
+      NODE_REQUIRED: v20.20.2
+      EXPECTED_TESTS: "437"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Set up Node.js 20.20.2 (action pinned to a full commit SHA)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20.20.2"
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Check Node version (must be exactly v20.20.2)
+        id: node
+        run: |
+          set -o pipefail
+          found="$(node --version)"
+          echo "node found: $found, required: $NODE_REQUIRED"
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+          if [ "$found" = "$NODE_REQUIRED" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Node $found is not $NODE_REQUIRED; verification is inconclusive and is not being run"
+          fi
+
+      - name: Fetch the exact commit (read-only, no credentials)
+        if: steps.node.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          git init --quiet src
+          cd src
+          git remote add origin "$SOURCE"
+          git remote set-url --push origin DISABLED
+          git fetch --quiet --depth=1 origin "$COMMIT"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          git log -1 --format='commit %H%nparent %P%nsubject %s'
+
+      - name: Verify blob SHAs against the Stage 1 manifest
+        id: blobs
+        if: steps.node.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd src
+          while read -r path want; do
+            got=$(git rev-parse "HEAD:$path" 2>/dev/null || echo MISSING)
+            if [ "$got" = "$want" ]; then echo "ok   $path $got"; else echo "FAIL $path got=$got want=$want"; fi
+          done > ../blobs.txt <<'EOF'
+          index.html 5d6078461f045d90fb3a8aafc9e6a55857b29c82
+          tools/make-preview.mjs 26574f9d8a8ac98440162c30f2bea3cf6d4eddb8
+          tools/preview-edits.mjs 397b00197574bbe837d4b95feac9c1a7f9457a1b
+          pack/index.js ff9725fe1ea6c9a63cda0c1b8edbed9df0ef51a0
+          pack/rng.js 36655910b2099c2aa13c1ed9905c8769ff5ee275
+          pack/perf.js 51c2a88760e03f6c73c008a8e4acfa49098ee96d
+          preview.html 9165a9c2e9500a55468d74ce10223ffd14b3b646
+          tests/support/fakes.mjs e84be2d2d88c6bae49319881ae9476597e426bb6
+          tests/preview.test.mjs 272656699102b8c98a68b727edf5fad827b84cae
+          tests/pack.core.test.mjs 9861b4342e568ff4f6937d66dddf2291ca722561
+          tests/pack.perf.test.mjs 96ac58bcf3d4ff1e02412beba5241b4f87e4e60a
+          tests/pack.parity.test.mjs a88e32aebfae769568045e9d8ac9782ecf253f8e
+          EOF
+          cat ../blobs.txt
+          ! grep -q '^FAIL' ../blobs.txt
+
+      - name: Generator check
+        id: generator
+        if: steps.node.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd src
+          node tools/make-preview.mjs --check 2>&1 | tee ../generator.log
+
+      - name: Full test suite
+        id: tests
+        if: steps.node.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd src
+          code=0
+          node --test --test-reporter=tap tests/ > ../tests.log 2>&1 || code=$?
+          echo "::group::node --test tests/ (complete output)"
+          cat ../tests.log
+          echo "::endgroup::"
+          echo "exit code: $code"
+          exit "$code"
+
+      - name: Summary
+        id: summary
+        if: always()
+        env:
+          NODE_OK: ${{ steps.node.outputs.ok }}
+          NODE_FOUND: ${{ steps.node.outputs.found }}
+          BLOBS: ${{ steps.blobs.outcome }}
+          GEN: ${{ steps.generator.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+        run: |
+          set +e
+          cnt() { grep -E "^# $1 [0-9]" tests.log 2>/dev/null | tail -n1 | awk '{print $3}'; }
+          T=$(cnt tests); P=$(cnt pass); F=$(cnt fail); C=$(cnt cancelled); S=$(cnt skipped); D=$(cnt todo)
+          BOK=$(grep -c '^ok' blobs.txt 2>/dev/null); BFAIL=$(grep -c '^FAIL' blobs.txt 2>/dev/null)
+          HEAD_SHA=$(git -C src rev-parse HEAD 2>/dev/null || echo "not fetched")
+          PARENT=$(git -C src log -1 --format=%P 2>/dev/null || echo "not fetched")
+          if [ "$NODE_OK" != "true" ]; then
+            R=INCONCLUSIVE
+          elif [ "$BLOBS" = success ] && [ "$GEN" = success ] && [ "$TESTS" = success ] && [ "$HEAD_SHA" = "$COMMIT" ] \
+               && [ "$T" = "$EXPECTED_TESTS" ] && [ "$P" = "$EXPECTED_TESTS" ] && [ "$F" = 0 ] && [ "$C" = 0 ] && [ "$S" = 0 ] && [ "$D" = 0 ]; then
+            R=PASS
+          else
+            R=FAIL
+          fi
+          {
+            echo "### Stage 1 verification: $R"
+            echo "- Required commit: \`$COMMIT\`; fetched: \`$HEAD_SHA\` (parent \`$PARENT\`)"
+            echo "- Node: found \`${NODE_FOUND:-unknown}\`, required \`$NODE_REQUIRED\`"
+            if [ "$NODE_OK" != "true" ]; then
+              echo "- Verification was not run because Node is not exactly $NODE_REQUIRED. This result is inconclusive."
+            else
+              echo "- Blob checks (step: $BLOBS): ${BOK:-n/a} ok, ${BFAIL:-n/a} failed"
+              echo "- Generator check (step: $GEN): $(tail -n1 generator.log 2>/dev/null)"
+              echo "- Tests (step: $TESTS): tests=${T:-n/a} pass=${P:-n/a} fail=${F:-n/a} cancelled=${C:-n/a} skipped=${S:-n/a} todo=${D:-n/a} (PASS needs exactly $EXPECTED_TESTS tests, all passing)"
+              echo "- The complete test output is in the job log, group 'node --test tests/ (complete output)'."
+            fi
+          } > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$R" = PASS ]
